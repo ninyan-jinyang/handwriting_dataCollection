@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Handwriting Collector</title>
+<style>
+/* ===== Theme ===== */
+:root{--bg:#eef1f4;--panel:#fff;--text:#1b2430;--muted:#5d6876;--line:#cdd4dc;--ink:#14213d;--accent:#1f5fbf;--warn:#b3261e;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#151a20;--panel:#222a33;--text:#e8edf2;--muted:#9aa6b2;--line:#3a4552;--accent:#7aa7ff;--warn:#ff8a80;color-scheme:dark}}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--text);font:16px/1.4 -apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif}
+body{display:flex;flex-direction:column;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);-webkit-user-select:none;user-select:none}
+/* ===== Controls ===== */
+header,footer{display:flex;flex-wrap:wrap;gap:10px 14px;align-items:flex-end;padding:10px 16px;max-width:1000px;width:100%;margin:0 auto}
+label{display:flex;flex-direction:column;gap:3px;font-size:13px;color:var(--muted)}
+label.inline{flex-direction:row;align-items:center;gap:6px}
+input[type=text],select{font-size:18px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--text);-webkit-user-select:text;user-select:text}
+#writer{width:130px}#character{width:80px;text-align:center;font-size:22px}
+.status{margin-left:auto;display:flex;align-items:center;gap:8px;font-size:14px}
+.dot{width:14px;height:14px;border-radius:50%;background:var(--line)}
+.dot.on{background:#e0322b;box-shadow:0 0 0 5px rgba(224,50,43,.25)}
+button{font-size:17px;padding:10px 16px;border-radius:10px;border:1px solid var(--line);background:var(--panel);color:var(--text);cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+button.danger{color:var(--warn)}
+button:disabled{opacity:.4}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.spacer{flex:1}
+/* ===== Canvas: square, so normalized x and y share one scale ===== */
+main{flex:1;min-height:0;display:flex;justify-content:center;align-items:center;padding:0 16px}
+#wrap{width:min(100%,calc(100vh - 200px));width:min(100%,calc(100dvh - 200px));min-width:260px;aspect-ratio:1/1;border:2px solid var(--line);border-radius:6px;overflow:hidden}
+#pad{display:block;width:100%;height:100%;background:#fff;touch-action:none;-webkit-touch-callout:none}
+#info{width:100%;max-width:1000px;margin:0 auto;padding:2px 16px;font-size:14px;color:var(--muted);display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+#msg.err{color:var(--warn)}
+</style>
+</head>
+<body>
+<header>
+  <label>Writer<input id="writer" type="text" list="writers" value="Nina" autocomplete="off"></label>
+  <datalist id="writers"><option value="Nina"><option value="Chandan"></datalist>
+  <label>Language<select id="language"><option>English</option><option>Chinese</option></select></label>
+  <label>Character<input id="character" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></label>
+  <label class="inline"><input id="allowAll" type="checkbox"> Allow finger/mouse</label>
+  <div class="status"><span id="dot" class="dot"></span><span id="statusText">Idle</span></div>
+</header>
+<main><div id="wrap"><canvas id="pad"></canvas></div></main>
+<div id="info"><span id="counter">0 samples saved</span><span id="msg"></span></div>
+<footer>
+  <button id="undoBtn">Undo stroke</button>
+  <button id="clearBtn">Clear</button>
+  <button id="saveBtn" class="primary">Save sample</button>
+  <span class="spacer"></span>
+  <button id="dropBtn">Remove last saved</button>
+  <button id="exportBtn" class="primary">Export JSON</button>
+  <button id="downloadBtn">Download</button>
+  <button id="wipeBtn" class="danger">Delete all</button>
+</footer>
+
+<script>
+'use strict';
+/* ========== 1. State ========== */
+const STORAGE_KEY = 'hw_collector_samples_v1';
+const FORMAT_VERSION = '1.0';
+const $ = id => document.getElementById(id);
+const canvas = $('pad'), ctx = canvas.getContext('2d');
+
+let samples = [];      // saved samples (this browser session)
+let strokes = [];      // strokes of the sample being written
+let current = null;    // stroke currently being drawn (also last item of strokes)
+let activeId = null;   // pointerId of the pen that is down
+let rect = null;       // canvas rect cached at pointerdown
+let sampleT0 = null;   // event timeStamp of the sample's first pen-down
+let sampleStartISO = null;
+
+/* ========== 2. Helpers ========== */
+const num = v => (typeof v === 'number' && isFinite(v)) ? v : null;   // missing values -> null
+const r6 = v => Math.round(v * 1e6) / 1e6;                             // sub-pixel precision kept
+function codepoints(s){ return [...s].map(c => 'U+' + c.codePointAt(0).toString(16).toUpperCase().padStart(4,'0')).join(' '); }
+function flash(text, isErr){ const m = $('msg'); m.textContent = text; m.className = isErr ? 'err' : ''; }
+
+/* Build one raw data point from a pointer event. Coordinates are only normalized, never smoothed. */
+function makePoint(e){
+  return {
+    x: r6((e.clientX - rect.left) / rect.width),
+    y: r6((e.clientY - rect.top) / rect.height),
+    t_ms: Math.round((e.timeStamp - sampleT0) * 1000) / 1000,
+    pressure: num(e.pressure),
+    tilt_x: num(e.tiltX),
+    tilt_y: num(e.tiltY),
+    twist: num(e.twist),
+    altitude: num(e.altitudeAngle),   // radians, Safari/Pencil when available
+    azimuth: num(e.azimuthAngle)
+  };
+}
+
+/* ========== 3. Rendering (display only) ========== */
+function resizeCanvas(){
+  const r = canvas.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(r.width * dpr); canvas.height = Math.round(r.height * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  redraw();
+}
+function widthFor(p){ const s = canvas.clientWidth / 300; return s * (1.2 + 2.6 * (p.pressure ?? 0.5)); }
+function drawSegment(a, b){
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  ctx.strokeStyle = '#14213d'; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.lineWidth = widthFor(b);
+  ctx.beginPath(); ctx.moveTo(a.x * w, a.y * h); ctx.lineTo(b.x * w, b.y * h); ctx.stroke();
+}
+function drawDot(p){
+  ctx.fillStyle = '#14213d';
+  ctx.beginPath(); ctx.arc(p.x * canvas.clientWidth, p.y * canvas.clientHeight, widthFor(p) / 2, 0, Math.PI * 2); ctx.fill();
+}
+function drawGuides(){
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  ctx.strokeStyle = '#e3e8ee'; ctx.lineWidth = 1; ctx.setLineDash([6, 6]);
+  ctx.beginPath(); ctx.moveTo(w/2, 0); ctx.lineTo(w/2, h); ctx.moveTo(0, h/2); ctx.lineTo(w, h/2); ctx.stroke();
+  ctx.setLineDash([]);
+}
+function redraw(){
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.clientWidth, canvas.clientHeight);
+  drawGuides();
+  for (const s of strokes){
+    const p = s.points;
+    if (p.length === 1) drawDot(p[0]);
+    for (let i = 1; i < p.length; i++) drawSegment(p[i-1], p[i]);
+  }
+}
+
+/* ========== 4. Pointer input ========== */
+function accepts(e){ return e.pointerType === 'pen' || $('allowAll').checked; }
+function setRecording(on){ $('dot').classList.toggle('on', on); $('statusText').textContent = on ? 'Recording stroke' : 'Idle'; }
+
+function addPoint(e){
+  const p = makePoint(e), pts = current.points, prev = pts[pts.length - 1];
+  pts.push(p);
+  if (prev) drawSegment(prev, p); else drawDot(p);
+}
+
+canvas.addEventListener('pointerdown', e => {
+  if (!accepts(e) || activeId !== null) return;
+  e.preventDefault();
+  if (document.activeElement) document.activeElement.blur();   // hide keyboard
+  activeId = e.pointerId;
+  try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+  rect = canvas.getBoundingClientRect();
+  if (sampleT0 === null){ sampleT0 = e.timeStamp; sampleStartISO = new Date().toISOString(); }
+  current = { stroke_id: strokes.length, pointer_type: e.pointerType, points: [] };
+  strokes.push(current);
+  addPoint(e);
+  setRecording(true); updateUI();
+});
+
+canvas.addEventListener('pointermove', e => {
+  if (e.pointerId !== activeId || !current) return;   // ignores Pencil hover and other pointers
+  e.preventDefault();
+  let evs = [];
+  if (typeof e.getCoalescedEvents === 'function'){ try { evs = e.getCoalescedEvents(); } catch (_) {} }
+  if (!evs || !evs.length) evs = [e];                   // fallback when unsupported
+  for (const ev of evs) addPoint(ev);
+});
+
+function endStroke(e){
+  if (e.pointerId !== activeId) return;
+  activeId = null; current = null;
+  setRecording(false); updateUI();
+}
+canvas.addEventListener('pointerup', endStroke);
+canvas.addEventListener('pointercancel', endStroke);
+canvas.addEventListener('lostpointercapture', endStroke);
+// Stop iOS scrolling, magnifier and zoom gestures on the canvas
+['touchstart','touchmove'].forEach(t => canvas.addEventListener(t, e => e.preventDefault(), { passive: false }));
+document.addEventListener('gesturestart', e => e.preventDefault());
+
+/* ========== 5. Sample actions ========== */
+function clearCurrent(){ strokes = []; current = null; activeId = null; sampleT0 = null; sampleStartISO = null; redraw(); updateUI(); }
+
+function undoStroke(){
+  if (current || !strokes.length) return;
+  strokes.pop();
+  if (!strokes.length){ sampleT0 = null; sampleStartISO = null; }
+  redraw(); updateUI();
+}
+
+function saveSample(){
+  if (current) return;
+  const writer = $('writer').value.trim(), language = $('language').value, ch = $('character').value.trim();
+  if (!writer) return flash('Enter a writer name first.', true);
+  if (!ch) return flash('Type the character you wrote before saving.', true);
+  if (!strokes.length) return flash('Write the character on the canvas first.', true);
+  const n = samples.filter(s => s.writer_id === writer && s.language === language && s.character === ch).length + 1;
+  const last = strokes[strokes.length - 1].points;
+  samples.push({
+    sample_index: samples.length,
+    sample_number: n,                       // per writer + language + character
+    writer_id: writer, language, character: ch, unicode: codepoints(ch),
+    recorded_at: sampleStartISO,
+    duration_ms: last[last.length - 1].t_ms,
+    canvas: { width_css_px: Math.round(rect.width), height_css_px: Math.round(rect.height), device_pixel_ratio: window.devicePixelRatio || 1 },
+    user_agent: navigator.userAgent,
+    strokes: JSON.parse(JSON.stringify(strokes))
+  });
+  persist();
+  clearCurrent();
+  flash(`Saved ${writer} / ${language} / "${ch}" #${n}`);
+}
+
+function removeLastSaved(){
+  if (!samples.length) return;
+  const s = samples.pop(); persist(); updateUI();
+  flash(`Removed "${s.character}" #${s.sample_number}`);
+}
+
+function deleteAll(){
+  if (!samples.length && !strokes.length) return;
+  if (!confirm(`Delete all ${samples.length} saved samples? Export first if you need them.`)) return;
+  samples = []; persist(); clearCurrent(); flash('All samples deleted.');
+}
+
+/* ========== 6. Session storage (survives reloads, not closing the tab) ========== */
+function persist(){
+  try { sessionStorage.setItem(STORAGE_KEY, JSON.stringify(samples)); }
+  catch (_) { flash('Browser storage is full. Samples are kept in memory; export now.', true); }
+  updateUI();
+}
+function restore(){
+  try { const v = sessionStorage.getItem(STORAGE_KEY); if (v) samples = JSON.parse(v) || []; }
+  catch (_) { samples = []; }
+}
+
+/* ========== 7. Export ========== */
+function safeName(s){ return [...s].map(c => /[\\/:*?"<>|\s.%#]/.test(c) ? 'U' + c.codePointAt(0).toString(16) : c).join(''); }
+function fileName(){
+  const combos = new Set(samples.map(s => [s.writer_id, s.language, s.character].join('\u0000')));
+  if (combos.size === 1){ const s = samples[0]; return `${safeName(s.writer_id)}_${s.language}_${safeName(s.character)}_samples.json`; }
+  const writers = [...new Set(samples.map(s => s.writer_id))];
+  const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
+  return `${writers.length === 1 ? safeName(writers[0]) : 'all_writers'}_mixed_samples_${stamp}.json`;
+}
+function buildFile(){
+  const payload = {
+    format_version: FORMAT_VERSION,
+    exported_at: new Date().toISOString(),
+    coordinate_system: 'x,y normalized by the square canvas width/height; origin top-left, y grows downward. Values can fall slightly outside [0,1] if the pen left the canvas mid-stroke. t_ms is relative to the first pen-down of the sample. Missing sensor values are null.',
+    sample_count: samples.length,
+    samples
+  };
+  const name = fileName();
+  return { name, blob: new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }) };
+}
+function download(){
+  if (!samples.length) return flash('Save at least one sample before exporting.', true);
+  const { name, blob } = buildFile();
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  flash('Downloaded ' + name);
+}
+async function exportJSON(){
+  if (!samples.length) return flash('Save at least one sample before exporting.', true);
+  const { name, blob } = buildFile();
+  const file = new File([blob], name, { type: 'application/json' });
+  if (navigator.canShare && navigator.canShare({ files: [file] })){
+    try { await navigator.share({ files: [file], title: name }); flash('Shared ' + name); return; }
+    catch (err) { if (err && err.name === 'AbortError') return flash('Share cancelled.'); }
+  }
+  download();   // fallback when sharing files is unsupported or fails
+}
+
+/* ========== 8. UI wiring ========== */
+function updateUI(){
+  const w = $('writer').value.trim(), l = $('language').value, c = $('character').value.trim();
+  const same = samples.filter(s => s.writer_id === w && s.language === l && s.character === c).length;
+  $('counter').textContent = `${samples.length} sample${samples.length === 1 ? '' : 's'} saved` + (c ? `, ${same} of "${c}" by ${w}` : '');
+  const drawing = !!current;
+  $('undoBtn').disabled = drawing || !strokes.length;
+  $('clearBtn').disabled = drawing || !strokes.length;
+  $('saveBtn').disabled = drawing || !strokes.length;
+  $('dropBtn').disabled = !samples.length;
+  $('exportBtn').disabled = $('downloadBtn').disabled = !samples.length;
+}
+$('undoBtn').onclick = undoStroke;
+$('clearBtn').onclick = clearCurrent;
+$('saveBtn').onclick = saveSample;
+$('dropBtn').onclick = removeLastSaved;
+$('exportBtn').onclick = exportJSON;
+$('downloadBtn').onclick = download;
+$('wipeBtn').onclick = deleteAll;
+['writer','language','character'].forEach(id => $(id).addEventListener('input', updateUI));
+window.addEventListener('beforeunload', e => { if (samples.length) { e.preventDefault(); e.returnValue = ''; } });
+
+restore();
+new ResizeObserver(resizeCanvas).observe(canvas);
+resizeCanvas(); updateUI();
+</script>
+</body>
+</html>
